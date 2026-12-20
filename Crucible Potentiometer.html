@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SLAG-POT: Foundry Voltage Control</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background: #12100e;
+            color: #f4e6d8;
+            font-family: 'Segoe UI', Roboto, monospace, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+            user-select: none;
+        }
+
+        #game-wrap {
+            position: relative;
+            border: 3px solid #3c2f25;
+            box-shadow: 0 0 40px rgba(255, 102, 0, 0.2);
+            border-radius: 6px;
+            overflow: hidden;
+            background: #1a1512;
+        }
+
+        canvas {
+            display: block;
+            cursor: crosshair;
+        }
+
+        #hud {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 10px 16px;
+            background: rgba(18, 14, 11, 0.85);
+            border-bottom: 1px solid #4a3525;
+            font-size: 14px;
+            pointer-events: none;
+        }
+
+        .hud-group {
+            display: flex;
+            gap: 18px;
+            align-items: center;
+        }
+
+        .badge {
+            padding: 3px 8px;
+            border-radius: 4px;
+            background: #2b211a;
+            border: 1px solid #5a402c;
+            font-weight: bold;
+            color: #ffb86c;
+        }
+
+        .badge.danger {
+            color: #ff5555;
+            border-color: #ff5555;
+        }
+
+        .badge.good {
+            color: #50fa7b;
+            border-color: #50fa7b;
+        }
+
+        #controls-bar {
+            width: 960px;
+            max-width: 100vw;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px 4px;
+            font-size: 12px;
+            color: #b89f8d;
+        }
+
+        kbd {
+            background: #2b211a;
+            border: 1px solid #5a402c;
+            padding: 1px 5px;
+            border-radius: 3px;
+            color: #ffd5a1;
+            font-family: monospace;
+        }
+
+        button {
+            background: #d95d1e;
+            color: #fff;
+            border: none;
+            padding: 6px 14px;
+            border-radius: 4px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #f27430;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="game-wrap">
+        <canvas id="c" width="960" height="540"></canvas>
+        <div id="hud">
+            <div class="hud-group">
+                <span class="badge" id="stage-label">STAGE 1/2</span>
+                <span id="status-msg">Balance twin motors &amp; align mirrors</span>
+            </div>
+            <div class="hud-group">
+                <span class="badge" id="stability-label">LOCK: 0%</span>
+                <span class="badge" id="timer-label">TIME: 60.0s</span>
+            </div>
+        </div>
+    </div>
+    <div id="controls-bar">
+        <div>
+            Drag wipers with <strong>Mouse</strong> or <kbd>A</kbd>/<kbd>D</kbd> (Lane 1) &amp;
+            <kbd>←</kbd>/<kbd>→</kbd> (Lane 2) |
+            Toggle Switches: <strong>Click Switch</strong> or <kbd>1</kbd> / <kbd>2</kbd> |
+            Restart: <kbd>R</kbd>
+        </div>
+        <button id="restart-btn">Restart Stage (R)</button>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('c');
+        const ctx = canvas.getContext('2d');
+        const W = canvas.width, H = canvas.height;
+
+        const stageLabel = document.getElementById('stage-label');
+        const statusMsg = document.getElementById('status-msg');
+        const stabilityLabel = document.getElementById('stability-label');
+        const timerLabel = document.getElementById('timer-label');
+        document.getElementById('restart-btn').onclick = () => loadStage(state.stage);
+
+        const KEYS = {};
+        window.addEventListener('keydown', e => {
+            KEYS[e.code] = true;
+            if (e.code === 'KeyR') loadStage(state.stage);
+            if (e.code === 'Digit1' && state.switches[0]) toggleSwitch(0);
+            if (e.code === 'Digit2' && state.switches[1]) toggleSwitch(1);
+            if (e.code === 'Space' && (state.phase === 'win' || state.phase === 'lose' || state.phase === 'victory')) {
+                if (state.phase === 'win') loadStage(2);
+                else loadStage(state.phase === 'victory' ? 1 : state.stage);
+            }
+        });
+        window.addEventListener('keyup', e => KEYS[e.code] = false);
+
+        // Game State
+        const state = {
+            stage: 1,
+            phase: 'playing', // playing, win, lose, victory
+            timeLeft: 60,
+            lockProgress: 0,
+            lockTarget: 3.0, // seconds held in equilibrium
+            tolerance: 6,
+            sourceVoltage: 100,
+            potentiometers: [],
+            switches: [],
+            mirrors: [],
+            crusts: [],
+            sparks: [],
+            dragIndex: -1,
+            loseReason: '',
+            hintText: ''
+        };
+
+        function loadStage(n) {
+            state.stage = n;
+            state.phase = 'playing';
+            state.lockProgress = 0;
+            state.sparks = [];
+            state.dragIndex = -1;
+            state.loseReason = '';
+
+            if (n === 1) {
+                state.timeLeft = 65;
+                state.tolerance = 7;
+                state.lockTarget = 2.8;
+                state.hintText = 'Drag the wiper to split voltage 50V / 50V. Press [1] to rotate mirror to 0° (horizontal) so both motors receive power.';
+                state.potentiometers = [
+                    { x: 220, y: 270, w: 520, h: 28, t: 0.25, targetA: 50, targetB: 50, label: 'MAIN SLAG POT' }
+                ];
+                state.mirrors = [
+                    { x: 480, y: 150, angleDeg: 45, targetDeg: 0, radius: 38, id: 0 }
+                ];
+                state.switches = [
+                    { x: 480, y: 400, r: 24, on: false, mirrorId: 0, label: 'SW-1 [1]' }
+                ];
+                state.crusts = [
+                    { x: 650, y: 270, vx: -65, r: 16, minX: 250, maxX: 710, laneY: 270, active: true }
+                ];
+            } else {
+                state.timeLeft = 50;
+                state.tolerance = 4.5;
+                state.lockTarget = 3.2;
+                state.hintText = 'Dual-lane! Lane 1: 60V/40V | Lane 2: 35V/65V. Align both mirrors [1] & [2] and dodge cooling slag crusts.';
+                state.potentiometers = [
+                    { x: 110, y: 220, w: 330, h: 26, t: 0.2, targetA: 60, targetB: 40, label: 'POT-A (60 / 40)' },
+                    { x: 520, y: 310, w: 330, h: 26, t: 0.8, targetA: 35, targetB: 65, label: 'POT-B (35 / 65)' }
+                ];
+                state.mirrors = [
+                    { x: 275, y: 118, angleDeg: 135, targetDeg: 0, radius: 34, id: 0 },
+                    { x: 685, y: 118, angleDeg: 45, targetDeg: 90, radius: 34, id: 1 }
+                ];
+                state.switches = [
+                    { x: 275, y: 425, r: 24, on: false, mirrorId: 0, label: 'SW-1 [1]' },
+                    { x: 685, y: 425, r: 24, on: false, mirrorId: 1, label: 'SW-2 [2]' }
+                ];
+                state.crusts = [
+                    { x: 400, y: 220, vx: -115, r: 15, minX: 130, maxX: 420, laneY: 220, active: true },
+                    { x: 560, y: 310, vx: 135, r: 15, minX: 540, maxX: 830, laneY: 310, active: true }
+                ];
+            }
+            stageLabel.textContent = `STAGE ${n}/2`;
+        }
+
+        function toggleSwitch(idx) {
+            if (state.phase !== 'playing') return;
+            const sw = state.switches[idx];
+            sw.on = !sw.on;
+            const m = state.mirrors[sw.mirrorId];
+            m.angleDeg = (m.angleDeg + 45) % 180;
+            spawnSparks(m.x, m.y, '#ffaa33', 10);
+        }
+
+        function spawnSparks(x, y, color, count) {
+            for (let i = 0; i < count; i++) {
+                const a = Math.random() * Math.PI * 2;
+                const sp = 40 + Math.random() * 110;
+                state.sparks.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.4 + Math.random() * 0.3, color });
+            }
+        }
+
+        // Pointer Input
+        function getMouse(e) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (e.clientX - rect.left) * (W / rect.width),
+                y: (e.clientY - rect.top) * (H / rect.height)
+            };
+        }
+
+        canvas.addEventListener('mousedown', e => {
+            if (state.phase !== 'playing') return;
+            const p = getMouse(e);
+            // Check switches
+            for (let i = 0; i < state.switches.length; i++) {
+                const sw = state.switches[i];
+                if (Math.hypot(p.x - sw.x, p.y - sw.y) <= sw.r + 6) {
+                    toggleSwitch(i);
+                    return;
+                }
+            }
+            // Check wipers
+            for (let i = 0; i < state.potentiometers.length; i++) {
+                const pot = state.potentiometers[i];
+                const wx = pot.x + pot.t * pot.w;
+                if (Math.abs(p.x - wx) < 36 && Math.abs(p.y - pot.y) < 34) {
+                    state.dragIndex = i;
+                    return;
+                }
+                if (p.x >= pot.x && p.x <= pot.x + pot.w && Math.abs(p.y - pot.y) < 26) {
+                    pot.t = Math.max(0.02, Math.min(0.98, (p.x - pot.x) / pot.w));
+                    state.dragIndex = i;
+                    return;
+                }
+            }
+        });
+
+        window.addEventListener('mousemove', e => {
+            if (state.dragIndex === -1 || state.phase !== 'playing') return;
+            const p = getMouse(e);
+            const pot = state.potentiometers[state.dragIndex];
+            pot.t = Math.max(0.02, Math.min(0.98, (p.x - pot.x) / pot.w));
+        });
+
+        window.addEventListener('mouseup', () => state.dragIndex = -1);
+
+        // Update Loop
+        let lastTime = performance.now();
+        function loop(now) {
+            const dt = Math.min(0.05, (now - lastTime) / 1000);
+            lastTime = now;
+            update(dt);
+            draw();
+            requestAnimationFrame(loop);
+        }
+
+        function update(dt) {
+            // Particles
+            for (let i = state.sparks.length - 1; i >= 0; i--) {
+                const s = state.sparks[i];
+                s.x += s.vx * dt;
+                s.y += s.vy * dt;
+                s.life -= dt;
+                if (s.life <= 0) state.sparks.splice(i, 1);
+            }
+
+            if (state.phase !== 'playing') return;
+
+            // Keyboard wiper sliding
+            if (KEYS['KeyA']) state.potentiometers[0].t = Math.max(0.02, state.potentiometers[0].t - 0.55 * dt);
+            if (KEYS['KeyD']) state.potentiometers[0].t = Math.min(0.98, state.potentiometers[0].t + 0.55 * dt);
+            if (state.potentiometers[1]) {
+                if (KEYS['ArrowLeft']) state.potentiometers[1].t = Math.max(0.02, state.potentiometers[1].t - 0.55 * dt);
+                if (KEYS['ArrowRight']) state.potentiometers[1].t = Math.min(0.98, state.potentiometers[1].t + 0.55 * dt);
+            }
+
+            // Timer
+            state.timeLeft -= dt;
+            if (state.timeLeft <= 0) {
+                state.timeLeft = 0;
+                state.phase = 'lose';
+                state.loseReason = 'SMELTING HALL OVERHEATED — TIME EXPIRED';
+                return;
+            }
+
+            // Move cooling slag crusts & check collision with wipers
+            for (const c of state.crusts) {
+                c.x += c.vx * dt;
+                if (c.x < c.minX) { c.x = c.minX; c.vx = Math.abs(c.vx); }
+                if (c.x > c.maxX) { c.x = c.maxX; c.vx = -Math.abs(c.vx); }
+
+                for (const pot of state.potentiometers) {
+                    if (Math.abs(pot.y - c.laneY) > 10) continue;
+                    const wx = pot.x + pot.t * pot.w;
+                    if (Math.abs(wx - c.x) < c.r + 10) {
+                        spawnSparks(wx, pot.y, '#6ec6ff', 14);
+                        state.phase = 'lose';
+                        state.loseReason = 'WIPER SHATTERED BY COOLING SLAG CRUST';
+                        return;
+                    }
+                }
+            }
+
+            // Check equilibrium (all pots balanced + all mirrors aligned)
+            let allGood = true;
+            for (const pot of state.potentiometers) {
+                const vA = pot.t * state.sourceVoltage;
+                const vB = (1 - pot.t) * state.sourceVoltage;
+                if (Math.abs(vA - pot.targetA) > state.tolerance || Math.abs(vB - pot.targetB) > state.tolerance) {
+                    allGood = false;
+                }
+            }
+            for (const m of state.mirrors) {
+                if (m.angleDeg !== m.targetDeg) allGood = false;
+            }
+
+            if (allGood) {
+                state.lockProgress += dt;
+                if (state.lockProgress >= state.lockTarget) {
+                    state.lockProgress = state.lockTarget;
+                    state.phase = state.stage === 1 ? 'win' : 'victory';
+                    spawnSparks(W / 2, H / 2, '#50fa7b', 35);
+                }
+            } else {
+                state.lockProgress = Math.max(0, state.lockProgress - dt * 0.8);
+            }
+
+            // Update HUD
+            const pct = Math.round((state.lockProgress / state.lockTarget) * 100);
+            stabilityLabel.textContent = `LOCK: ${pct}%`;
+            stabilityLabel.className = 'badge ' + (allGood ? 'good' : '');
+            timerLabel.textContent = `TIME: ${state.timeLeft.toFixed(1)}s`;
+            timerLabel.className = 'badge ' + (state.timeLeft < 12 ? 'danger' : '');
+            statusMsg.textContent = allGood ? 'HOLD STEADY — SYNCHRONIZING MOTORS!' : state.hintText;
+        }
+
+        function draw() {
+            // Foundry background
+            const bg = ctx.createLinearGradient(0, 0, 0, H);
+            bg.addColorStop(0, '#1e1612');
+            bg.addColorStop(1, '#120d0a');
+            ctx.fillStyle = bg;
+            ctx.fillRect(0, 0, W, H);
+
+            // Subtle industrial grid
+            ctx.strokeStyle = 'rgba(255, 140, 60, 0.05)';
+            ctx.lineWidth = 1;
+            for (let x = 0; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+            for (let y = 0; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+            // Mirrors & target alignment rings
+            for (const m of state.mirrors) {
+                const aligned = m.angleDeg === m.targetDeg;
+                ctx.save();
+                ctx.translate(m.x, m.y);
+                // Ring
+                ctx.beginPath();
+                ctx.arc(0, 0, m.radius, 0, Math.PI * 2);
+                ctx.fillStyle = '#261d18';
+                ctx.fill();
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = aligned ? '#50fa7b' : '#ff7b29';
+                ctx.stroke();
+
+                // Target ghost line
+                ctx.save();
+                ctx.rotate(m.targetDeg * Math.PI / 180);
+                ctx.strokeStyle = 'rgba(80, 250, 123, 0.35)';
+                ctx.setLineDash([5, 5]);
+                ctx.beginPath();
+                ctx.moveTo(-m.radius + 6, 0);
+                ctx.lineTo(m.radius - 6, 0);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.restore();
+
+                // Rotating Mirror panel
+                ctx.rotate(m.angleDeg * Math.PI / 180);
+                ctx.fillStyle = aligned ? '#9bf6ff' : '#d8c3a5';
+                ctx.fillRect(-m.radius + 8, -5, (m.radius - 8) * 2, 10);
+                ctx.restore();
+
+                ctx.fillStyle = aligned ? '#50fa7b' : '#ffb86c';
+                ctx.font = 'bold 12px monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText(`MIRROR ${m.angleDeg}° → ${m.targetDeg}°`, m.x, m.y + m.radius + 16);
+            }
+
+            // Potentiometers (molten slag tracks)
+            for (const pot of state.potentiometers) {
+                const vA = pot.t * state.sourceVoltage;
+                const vB = (1 - pot.t) * state.sourceVoltage;
+                const ok = Math.abs(vA - pot.targetA) <= state.tolerance && Math.abs(vB - pot.targetB) <= state.tolerance;
+
+                // Label
+                ctx.fillStyle = '#e6cbb3';
+                ctx.font = 'bold 13px monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText(pot.label, pot.x + pot.w / 2, pot.y - 36);
+
+                // Target zone marker
+                const tx = pot.x + (pot.targetA / state.sourceVoltage) * pot.w;
+                const tolW = (state.tolerance / state.sourceVoltage) * pot.w * 2;
+                ctx.fillStyle = 'rgba(80, 250, 123, 0.18)';
+                ctx.fillRect(tx - tolW / 2, pot.y - pot.h / 2 - 6, tolW, pot.h + 12);
+
+                // Molten slag track
+                const slag = ctx.createLinearGradient(pot.x, 0, pot.x + pot.w, 0);
+                slag.addColorStop(0, '#ff4500');
+                slag.addColorStop(0.5, '#ff9900');
+                slag.addColorStop(1, '#ff4500');
+                ctx.fillStyle = slag;
+                ctx.fillRect(pot.x, pot.y - pot.h / 2, pot.w, pot.h);
+                ctx.strokeStyle = ok ? '#50fa7b' : '#5e4332';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(pot.x, pot.y - pot.h / 2, pot.w, pot.h);
+
+                // Wiper contact
+                const wx = pot.x + pot.t * pot.w;
+                ctx.fillStyle = ok ? '#50fa7b' : '#f4f1de';
+                ctx.fillRect(wx - 7, pot.y - 24, 14, 48);
+                ctx.strokeStyle = '#120d0a';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(wx - 7, pot.y - 24, 14, 48);
+
+                // Twin motor readouts
+                ctx.font = 'bold 12px monospace';
+                ctx.textAlign = 'left';
+                ctx.fillStyle = ok ? '#50fa7b' : '#ffb86c';
+                ctx.fillText(`M1: ${vA.toFixed(1)}V (${pot.targetA}V)`, pot.x, pot.y + 38);
+                ctx.textAlign = 'right';
+                ctx.fillText(`M2: ${vB.toFixed(1)}V (${pot.targetB}V)`, pot.x + pot.w, pot.y + 38);
+            }
+
+            // Cooling slag crusts (hazards)
+            for (const c of state.crusts) {
+                ctx.beginPath();
+                ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+                ctx.fillStyle = '#4a5568';
+                ctx.fill();
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = '#90cdf4';
+                ctx.stroke();
+                ctx.fillStyle = '#1a202c';
+                ctx.beginPath();
+                ctx.arc(c.x - 4, c.y - 3, 4, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Switches
+            for (const sw of state.switches) {
+                ctx.beginPath();
+                ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+                ctx.fillStyle = sw.on ? '#d95d1e' : '#332720';
+                ctx.fill();
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = sw.on ? '#ffd166' : '#7f624f';
+                ctx.stroke();
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 11px monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText(sw.label, sw.x, sw.y + 4);
+                ctx.fillStyle = '#b89f8d';
+                ctx.fillText('ROTATE +45°', sw.x, sw.y + sw.r + 16);
+            }
+
+            // Sparks
+            for (const s of state.sparks) {
+                ctx.fillStyle = s.color;
+                ctx.globalAlpha = Math.max(0, s.life * 1.5);
+                ctx.fillRect(s.x - 2, s.y - 2, 4, 4);
+            }
+            ctx.globalAlpha = 1;
+
+            // Overlay for Win / Lose / Victory
+            if (state.phase !== 'playing') {
+                ctx.fillStyle = 'rgba(10, 8, 6, 0.78)';
+                ctx.fillRect(0, 0, W, H);
+                ctx.textAlign = 'center';
+                if (state.phase === 'win') {
+                    ctx.fillStyle = '#50fa7b';
+                    ctx.font = 'bold 40px monospace';
+                    ctx.fillText('STAGE 1 COMPLETE', W / 2, H / 2 - 20);
+                    ctx.fillStyle = '#f4e6d8';
+                    ctx.font = '18px monospace';
+                    ctx.fillText('Press [SPACE] for Stage 2: Dual-Target Split', W / 2, H / 2 + 24);
+                } else if (state.phase === 'victory') {
+                    ctx.fillStyle = '#50fa7b';
+                    ctx.font = 'bold 40px monospace';
+                    ctx.fillText('FOUNDRY SYNCHRONIZED!', W / 2, H / 2 - 20);
+                    ctx.fillStyle = '#f4e6d8';
+                    ctx.font = '18px monospace';
+                    ctx.fillText('Both stages cleared. Press [SPACE] to play again.', W / 2, H / 2 + 24);
+                } else {
+                    ctx.fillStyle = '#ff5555';
+                    ctx.font = 'bold 38px monospace';
+                    ctx.fillText('MELTDOWN FAILURE', W / 2, H / 2 - 20);
+                    ctx.fillStyle = '#f4e6d8';
+                    ctx.font = '18px monospace';
+                    ctx.fillText(state.loseReason, W / 2, H / 2 + 16);
+                    ctx.fillStyle = '#ffb86c';
+                    ctx.fillText('Press [R] or [SPACE] to retry stage', W / 2, H / 2 + 50);
+                }
+            }
+        }
+
+        loadStage(1);
+        requestAnimationFrame(loop);
+    </script>
+</body>
+
+</html>
